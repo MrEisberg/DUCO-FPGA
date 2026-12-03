@@ -1,103 +1,69 @@
-// Ultra-compact Shift-Register SHA-1 Core (1 round/cycle, lockstep-ready)
-// - Uses a 16-word shift register instead of an indexed ring buffer (zero 16:1 muxes)
-// - Pre-adds (e + K + W) one cycle ahead to shorten the critical path
-// - Compares against pre-subtracted adj_target (zero H_INIT adders)
+// Ultra-compact 3-Stage Pre-Add SHA-1 Core with Shared Linear Message Schedule
+// - Zero per-core message schedule FFs: W_g[t] = w_shared ^ delta_g(u_in)
+// - 3-stage pre-addition (kw_p2 -> ekw_p1 -> fekw_p0 -> a): every stage is at most
+//   1 LUT level + 1 single 32-bit carry chain for high Fmax
+// - Streaming 32-bit comparator on `a` across rounds 76..80 (eliminates `d`, `e_final`,
+//   and 160-bit per-core comparators)
 
-module sha1_core (
-    input  wire         clk,
-    input  wire         rst_n,
-    input  wire         load,
-    input  wire         run,
-    input  wire [1:0]   round_sel,   // 0: 0..19, 1: 20..39, 2: 40..59, 3: 60..79
-    input  wire [31:0]  k_next,      // sha1_k(t + 1)
-    input  wire [319:0] base_hash,   // W[0..9] (shared across cores)
-    input  wire [31:0]  w10_in,
-    input  wire [31:0]  w11_in,
-    input  wire [31:0]  w12_in,
-    input  wire [15:0]  bit_len_in,
-    input  wire [159:0] adj_target,  // target_hash - {H0..H4}_INIT
-    output reg          match_h4,    // Registered H4 check (valid at t == 77)
-    output wire         match
+module sha1_core #(
+    parameter [3:0] DIGIT = 4'd0
+) (
+    input  wire        clk,
+    input  wire        load_a,
+    input  wire [31:0] mid_a_in,
+    input  wire [1:0]  round_sel,   // round_sel for (t + 1)
+    input  wire [31:0] w_shared,    // W_grp[t + 3]
+    input  wire [31:0] u_in,        // Impulse U0[t + 3] for ones digit
+    input  wire [31:0] k_p3,        // K[t + 3]
+    input  wire        cmp_first,   // 1 at core round 76 (check H4)
+    input  wire        cmp_next,    // 1 at core rounds 77..80 (check H3..H0)
+    input  wire [31:0] target_word, // Expected word for current cmp cycle
+    output reg         match
 );
 
-    localparam [31:0] H0_INIT = 32'h67452301;
-    localparam [31:0] H1_INIT = 32'hEFCDAB89;
-    localparam [31:0] H2_INIT = 32'h98BADCFE;
-    localparam [31:0] H3_INIT = 32'h10325476;
-    localparam [31:0] H4_INIT = 32'hC3D2E1F0;
-    localparam [31:0] K0      = 32'h5A827999;
+    reg [31:0] a, b, c;
+    reg [31:0] kw_p2, ekw_p1, fekw_p0;
 
-    reg [31:0] w [0:15];
-    reg [31:0] a, b, c, d, e_final;
-    reg [31:0] e_plus_kw;
+    // Linear message schedule offset for constant ones digit DIGIT (0..9)
+    // Popcount(DIGIT) <= 3, so w_g always fits in a single LUT4 level (0 LUTs for DIGIT==0)
+    wire [31:0] u_rot0 = u_in;
+    wire [31:0] u_rot1 = {u_in[30:0], u_in[31]};
+    wire [31:0] u_rot2 = {u_in[29:0], u_in[31:30]};
+    wire [31:0] u_rot3 = {u_in[28:0], u_in[31:29]};
 
-    function automatic [31:0] rotl32(input [31:0] x, input [4:0] n);
-        begin
-            rotl32 = (x << n) | (x >> (32 - n));
-        end
-    endfunction
+    wire [31:0] w_g = w_shared
+                    ^ (DIGIT[0] ? u_rot0 : 32'd0)
+                    ^ (DIGIT[1] ? u_rot1 : 32'd0)
+                    ^ (DIGIT[2] ? u_rot2 : 32'd0)
+                    ^ (DIGIT[3] ? u_rot3 : 32'd0);
 
-    reg [31:0] f_val;
-    always @(*) begin
-        case (round_sel)
-            2'd0:    f_val = (b & c) | ((~b) & d);
-            2'd1:    f_val = b ^ c ^ d;
-            2'd2:    f_val = (b & c) | (b & d) | (c & d);
-            default: f_val = b ^ c ^ d;
-        endcase
-    end
+    // Next-round f(B_{t+1}, C_{t+1}, D_{t+1}) = f(a, ROTL30(b), c)
+    // Factored into two LUT4s + 1 hard MUX2_LUT5 per bit
+    wire [31:0] b_rot30 = {b[1:0], b[31:2]};
+    wire [31:0] f_ch    = (a & b_rot30) | ((~a) & c);
+    wire [31:0] f_par   = a ^ b_rot30 ^ c;
+    wire [31:0] f_maj   = (a & b_rot30) | (a & c) | (b_rot30 & c);
 
-    wire [31:0] wt_exp = rotl32(w[13] ^ w[8] ^ w[2] ^ w[0], 5'd1);
-    wire [31:0] temp   = rotl32(a, 5'd5) + f_val + e_plus_kw;
+    wire [31:0] f_lo    = round_sel[0] ? f_par : f_ch;
+    wire [31:0] f_hi    = round_sel[0] ? f_par : f_maj;
+    wire [31:0] f_val   = round_sel[1] ? f_hi  : f_lo;
 
-    // Full 160-bit registered state compared directly against pre-subtracted target
-    assign match = ({a, b, c, d, e_final} == adj_target);
+    wire [31:0] a_rot5  = {a[26:0], a[31:27]};
+    wire [31:0] a_next  = a_rot5 + fekw_p0;
+    wire        word_eq = (a == target_word);
 
-    integer i;
+    always @(posedge clk) begin
+        a       <= load_a ? mid_a_in : a_next;
+        b       <= a;
+        c       <= b_rot30;
+        kw_p2   <= w_g + k_p3;
+        ekw_p1  <= c + kw_p2;
+        fekw_p0 <= f_val + ekw_p1;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            a         <= 32'd0;
-            b         <= 32'd0;
-            c         <= 32'd0;
-            d         <= 32'd0;
-            e_final   <= 32'd0;
-            e_plus_kw <= 32'd0;
-            match_h4  <= 1'b0;
-            for (i = 0; i < 16; i = i + 1) begin
-                w[i] <= 32'd0;
-            end
-        end else if (load) begin
-            for (i = 0; i < 10; i = i + 1) begin
-                w[i] <= base_hash[319 - i*32 -: 32];
-            end
-            w[10] <= w10_in;
-            w[11] <= w11_in;
-            w[12] <= w12_in;
-            w[13] <= 32'd0;
-            w[14] <= 32'd0;
-            w[15] <= {16'd0, bit_len_in};
-
-            a         <= H0_INIT;
-            b         <= H1_INIT;
-            c         <= H2_INIT;
-            d         <= H3_INIT;
-            e_final   <= H4_INIT;
-            e_plus_kw <= (H4_INIT + K0) + base_hash[319:288];
-        end else if (run) begin
-            a         <= temp;
-            b         <= a;
-            c         <= rotl32(b, 5'd30);
-            d         <= c;
-            e_final   <= d;
-            e_plus_kw <= d + k_next + w[1];
-            match_h4  <= (rotl32(a, 5'd30) == adj_target[31:0]);
-
-            for (i = 0; i < 15; i = i + 1) begin
-                w[i] <= w[i + 1];
-            end
-            w[15] <= wt_exp;
-        end
+        if (cmp_first)
+            match <= word_eq;
+        else if (cmp_next)
+            match <= match & word_eq;
     end
 
 endmodule

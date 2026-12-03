@@ -9,10 +9,12 @@ module uart_rx #(
     output reg  [7:0] rx_data
 );
 
-    localparam [1:0] IDLE  = 2'd0;
-    localparam [1:0] START = 2'd1;
-    localparam [1:0] DATA  = 2'd2;
-    localparam [1:0] STOP  = 2'd3;
+    localparam [1:0]  IDLE         = 2'd0;
+    localparam [1:0]  START        = 2'd1;
+    localparam [1:0]  DATA         = 2'd2;
+    localparam [1:0]  STOP         = 2'd3;
+    localparam [15:0] BIT_END      = CLKS_PER_BIT[15:0] - 16'd1;
+    localparam [15:0] HALF_BIT_END = (CLKS_PER_BIT[15:0] >> 1) - 16'd1;
 
     reg [1:0]  state;
     reg [15:0] clk_cnt;
@@ -20,7 +22,7 @@ module uart_rx #(
     reg [7:0]  shift_reg;
     reg        rx_sync1, rx_sync2;
 
-    always @(posedge clk or negedge rst_n) begin
+    always @(posedge clk) begin
         if (!rst_n) begin
             rx_sync1 <= 1'b1;
             rx_sync2 <= 1'b1;
@@ -30,7 +32,7 @@ module uart_rx #(
         end
     end
 
-    always @(posedge clk or negedge rst_n) begin
+    always @(posedge clk) begin
         if (!rst_n) begin
             state     <= IDLE;
             clk_cnt   <= 16'd0;
@@ -51,7 +53,7 @@ module uart_rx #(
                 end
 
                 START: begin
-                    if (clk_cnt == (CLKS_PER_BIT / 2) - 1) begin
+                    if (clk_cnt == HALF_BIT_END) begin
                         if (!rx_sync2) begin
                             clk_cnt <= 16'd0;
                             state   <= DATA;
@@ -64,7 +66,7 @@ module uart_rx #(
                 end
 
                 DATA: begin
-                    if (clk_cnt == CLKS_PER_BIT - 1) begin
+                    if (clk_cnt == BIT_END) begin
                         clk_cnt            <= 16'd0;
                         shift_reg[bit_idx] <= rx_sync2;
                         if (bit_idx == 3'd7) begin
@@ -79,7 +81,7 @@ module uart_rx #(
                 end
 
                 STOP: begin
-                    if (clk_cnt == CLKS_PER_BIT - 1) begin
+                    if (clk_cnt == BIT_END) begin
                         clk_cnt  <= 16'd0;
                         rx_valid <= 1'b1;
                         rx_data  <= shift_reg;
