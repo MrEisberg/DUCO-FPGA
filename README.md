@@ -4,22 +4,23 @@ Hardware DUCO-S1 (Duino-Coin) SHA-1 miner in Verilog for the Sipeed Tang Nano 20
 
 ## Project Structure
 
-- `rtl/sha1_core.v` — Compact 16-word shift-register SHA-1 core (1 round/cycle, `e + K + W` pre-add, registered round-76 H4 early abort, full 160-bit match).
-- `rtl/duco_miner.v` — 10-core lockstep DUCO-S1 miner sharing a single prefix BCD counter (tests `10*prefix + 0..9` in parallel as a single miner to avoid the Kolka multi-miner penalty).
-- `rtl/duco_top.v` — Tang Nano 20K top-level wrapper with 115200 8N1 UART, Double-Dabble BCD converter, Power-On Reset + S1 button reset, and onboard status LED (`led` on pin 15, blinks on each completed job).
+- `rtl/sha1_core.v` — Ultra-compact 3-stage pre-add SHA-1 core with shared linear message schedule (zero per-core message schedule FFs, single 2-input carry chain per stage, streaming 32-bit H4..H0 match).
+- `rtl/duco_miner.v` — 25-core (`5×5` even-digit grid) lockstep DUCO-S1 miner with job-level rounds 0–9 midstate precomputation, single-port BSRAM impulse ROM, background `W_next[10..25]` pre-expansion, and pipelined round-76 early abort (74 cycles/batch, zero Kolka multi-miner penalty).
+- `rtl/duco_top.v` — Tang Nano 20K top-level wrapper with 921600 8N1 UART, self-recovering RX parser, zero-stripped Double-Dabble BCD, hardware cycle counter, synchronized POR + S1 button reset, and onboard status LED (`led` on pin 15, blinks on each completed job).
 - `rtl/uart_rx.v`, `rtl/uart_tx.v` — 8N1 UART transceiver.
-- `rtl/pll_60m.v` — Gowin `rPLL` (`27 MHz -> 60.0 MHz`).
-- `sim/tb_duco_miner.cpp` — Verilator unit testbench with verified SHA-1 test vectors.
+- `rtl/pll_99m.v` — Gowin `rPLL` (`27 MHz -> 99.0 MHz`).
+- `sim/tb_duco_miner.cpp` — Verilator unit testbench with 28 verified SHA-1 test vectors (0..100007, word-boundary crossings, and `max_nonce` boundaries).
 - `sim/sim_server.cpp` — Persistent Verilator stdin/stdout job solver for live pool mining in simulation.
-- `host/miner_host.py` — Python host miner supporting both `--backend sim` (Verilator) and `--backend serial` (Tang Nano 20K over USB-UART).
+- `host/miner_host.py` — Python host miner supporting both `--backend sim` (Verilator) and `--backend serial` (Tang Nano 20K over USB-UART, default 921600 baud, `TCP_NODELAY`, auto-resync).
 - `tangnano20k.cst` — Pin constraints for the Tang Nano 20K.
-- `Makefile` — Simulation (`sim`, `sim-server`) and FPGA (`synth`, `pnr`, `pack`, `flash`) targets.
+- `Makefile` — Simulation (`sim`, `sim-server`) and FPGA (`synth`, `pnr`, `pack`, `flash`, `flash-persist`) targets.
 
 ## Performance (Tang Nano 20K)
 
-| Branch | Architecture | Clock | `Fmax` | Hashrate |
-|---|---|---|---|---|
-| `master` | 10 cores × 1 round/cycle (shift-reg + early abort + `rPLL`) | 60.0 MHz | ~64.3 MHz | **~7.60 MH/s** |
+| Architecture | LUT4 | DFF | Clock | `Fmax` | Hashrate |
+|---|---|---|---|---|---|
+| Previous (`10-core` shift-reg + early abort) | 15,427 (74%) | 8,084 (51%) | 60.0 MHz | ~64.3 MHz | ~7.60 MH/s |
+| **Current (`25-core` 5×5 shared-schedule + midstate + 3-stage pre-add)** | **11,439 (55%)** | **7,852 (50%)** | **99.0 MHz** | **102.64 MHz** | **~33.45 MH/s** |
 
 ## 1. Install Tools
 

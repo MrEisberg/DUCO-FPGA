@@ -80,6 +80,7 @@ class SimBackend:
 class SerialBackend:
     def __init__(self, port: str, baud: int):
         self._use_pyserial = False
+        self._rx_buf = b""
         try:
             import serial  # type: ignore
             self.ser = serial.Serial(port, baudrate=baud, timeout=60)
@@ -91,6 +92,7 @@ class SerialBackend:
 
             self._os = os
             self._select = select
+            self._termios = termios
             baud_map = {
                 9600: termios.B9600,
                 19200: termios.B19200,
@@ -100,6 +102,7 @@ class SerialBackend:
                 230400: termios.B230400,
                 460800: termios.B460800,
                 921600: termios.B921600,
+                1000000: termios.B1000000,
             }
             if baud not in baud_map:
                 raise RuntimeError(f"Unsupported baud rate {baud} without pyserial")
@@ -112,30 +115,49 @@ class SerialBackend:
             attrs[4] = baud_map[baud]
             attrs[5] = baud_map[baud]
             termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
-            termios.tcflush(self.fd, termios.TCIOFLUSH)
+        self.resync()
+
+    def resync(self) -> None:
+        self._rx_buf = b""
+        if self._use_pyserial:
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            self.ser.write(b"\n")
+            self.ser.flush()
+            time.sleep(0.02)
+            self.ser.reset_input_buffer()
+        else:
+            self._termios.tcflush(self.fd, self._termios.TCIOFLUSH)
+            self._os.write(self.fd, b"\n")
+            time.sleep(0.02)
+            self._termios.tcflush(self.fd, self._termios.TCIOFLUSH)
 
     def solve(self, base_hash: str, target_hash: str, max_nonce: int) -> tuple[bool, int, int]:
         payload = f"{base_hash},{target_hash},{max_nonce}\n".encode("ascii")
-        if self._use_pyserial:
-            self.ser.write(payload)
-            self.ser.flush()
-            line = self.ser.readline().decode("ascii", errors="replace").strip()
-        else:
-            self._os.write(self.fd, payload)
-            buf = b""
-            while not buf.endswith(b"\n"):
-                r, _, _ = self._select.select([self.fd], [], [], 60.0)
-                if not r:
-                    raise RuntimeError("FPGA serial timeout")
-                chunk = self._os.read(self.fd, 64)
-                if not chunk:
-                    raise RuntimeError("FPGA serial EOF")
-                buf += chunk
-            line = buf.decode("ascii", errors="replace").strip()
-        if not line or line.startswith("ERR"):
-            raise RuntimeError(f"FPGA serial error: {line}")
-        found_s, nonce_s, cycles_s = line.split(",")
-        return found_s == "1", int(nonce_s), int(cycles_s)
+        try:
+            if self._use_pyserial:
+                self.ser.write(payload)
+                self.ser.flush()
+                line = self.ser.readline().decode("ascii", errors="replace").strip()
+            else:
+                self._os.write(self.fd, payload)
+                while b"\n" not in self._rx_buf:
+                    r, _, _ = self._select.select([self.fd], [], [], 60.0)
+                    if not r:
+                        raise RuntimeError("FPGA serial timeout")
+                    chunk = self._os.read(self.fd, 128)
+                    if not chunk:
+                        raise RuntimeError("FPGA serial EOF")
+                    self._rx_buf += chunk
+                raw_line, self._rx_buf = self._rx_buf.split(b"\n", 1)
+                line = raw_line.decode("ascii", errors="replace").strip()
+            if not line or line.startswith("ERR"):
+                raise RuntimeError(f"FPGA serial error: {line}")
+            found_s, nonce_s, cycles_s = line.split(",")
+            return found_s == "1", int(nonce_s), int(cycles_s)
+        except Exception:
+            self.resync()
+            raise
 
     def close(self) -> None:
         if self._use_pyserial:
@@ -162,6 +184,7 @@ def mine_loop(args: argparse.Namespace) -> None:
                 host, port = (args.host, args.port_num) if args.host else get_pool()
                 print(f"{c.DIM}{ts()}{c.RESET} {c.CYAN}[INFO]{c.RESET} Connecting to {host}:{port} ...")
                 with socket.create_connection((host, port), timeout=15) as sock:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     f = sock.makefile("rw", encoding="utf-8", newline="\n")
                     version = f.readline().strip()
                     print(f"{c.DIM}{ts()}{c.RESET} {c.CYAN}[INFO]{c.RESET} Connected (server v{version})")
@@ -214,7 +237,7 @@ def mine_loop(args: argparse.Namespace) -> None:
                             tag = f"{c.RED}[{feedback or 'BAD'}]{c.RESET}"
 
                         total_shares = good_shares + bad_shares
-                        cyc_str = f" cycles={cycles}" if args.backend == "sim" else ""
+                        cyc_str = f" cycles={cycles}" if cycles > 0 else ""
                         print(
                             f"{c.DIM}{ts()}{c.RESET} {tag} #{total_shares:<3} "
                             f"{c.BOLD}{fmt_hashrate(hashrate):>10}{c.RESET} "
@@ -241,7 +264,7 @@ def main() -> None:
     parser.add_argument("--backend", choices=["sim", "serial"], default="sim")
     parser.add_argument("--sim-bin", default="./obj_dir/server/Vduco_sim_server")
     parser.add_argument("--port", default="/dev/ttyUSB1", help="Serial port for FPGA")
-    parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
+    parser.add_argument("--baud", type=int, default=921600, help="Serial baud rate")
     parser.add_argument("--host", default=None, help="Optional pool IP/hostname")
     parser.add_argument("--port-num", type=int, default=2813, help="Optional pool port")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
